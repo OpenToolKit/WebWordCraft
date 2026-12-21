@@ -1,0 +1,9 @@
+WordCraft app icon files in this directory are derived from assets/app-icon/wordcraft-1024.png
+in https://github.com/storytold/wordcraft (v0.21.0).
+
+Original artwork for WordCraft, licensed under either of
+
+  * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  * MIT license (https://opensource.org/licenses/MIT)
+
+at your option.

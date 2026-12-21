@@ -1,0 +1,339 @@
+name: Build and Deploy WebWordCraft
+
+on:
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+  schedule:
+    # Check weekly on Sunday at 06:00 UTC for updates to the target version in VERSION (set VERSION to "latest" to track upstream releases).
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream WordCraft release tag (e.g. v0.21.0 or latest; blank = VERSION file)"
+        required: false
+        default: ""
+
+# Deny all permissions by default; grant least-privilege scopes per job.
+permissions: {}
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      should_deploy: ${{ steps.check.outputs.should_deploy }}
+      pages_enabled: ${{ steps.check.outputs.pages_enabled }}
+      version: ${{ steps.check.outputs.version }}
+      core_cache_suffix: ${{ steps.build_meta.outputs.core_cache_suffix }}
+    steps:
+      - name: Checkout scaffolding
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine target upstream version and Pages status
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.error, urllib.parse, urllib.request
+
+          VERSION_ARG_RE = re.compile(r"^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*)$")
+          TAG_RE = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$")
+
+          headers = {"User-Agent": "wordcraft-pwa-gha", "Accept": "application/vnd.github+json"}
+          token = os.environ.get("GITHUB_TOKEN")
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def api_get(url):
+              with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                  return json.loads(r.read(2 * 1024 * 1024).decode("utf-8"))
+
+          # 1. Check whether GitHub Pages (Actions mode) is enabled on this repo.
+          pages_enabled = False
+          pages_url = ""
+          repo = os.environ["GITHUB_REPOSITORY"]
+          try:
+              pages_info = api_get(f"https://api.github.com/repos/{repo}/pages")
+              candidate_url = (pages_info.get("html_url") or "").rstrip("/")
+              if candidate_url.startswith("https://"):
+                  pages_url = candidate_url
+              pages_enabled = pages_info.get("build_type") == "workflow"
+              if not pages_enabled:
+                  print(
+                      f"::notice::GitHub Pages is enabled with build_type={pages_info.get('build_type')!r}; "
+                      "switch Settings -> Pages -> Source to 'GitHub Actions' to enable deployment."
+                  )
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  print(
+                      "::notice::GitHub Pages is not enabled yet for this repository. "
+                      "Will run build & smoke test and skip deployment."
+                  )
+              else:
+                  print(f"::warning::Could not query GitHub Pages status (HTTP {exc.code}); skipping deploy.")
+          except (urllib.error.URLError, TimeoutError) as exc:
+              print(f"::warning::Network error querying GitHub Pages status ({exc}); skipping deploy.")
+
+          # 2. Resolve and strictly validate target upstream WordCraft release tag.
+          req_version = (os.environ.get("INPUT_VERSION") or "").strip()
+          if not req_version:
+              if os.path.isfile("VERSION"):
+                  req_version = open("VERSION", encoding="utf-8").read().strip()
+              else:
+                  req_version = "latest"
+
+          if not VERSION_ARG_RE.fullmatch(req_version):
+              raise SystemExit(f"error: invalid version input: {req_version!r}")
+
+          if req_version == "latest":
+              api_url = "https://api.github.com/repos/storytold/wordcraft/releases/latest"
+          else:
+              tag_param = req_version if req_version.startswith("v") else f"v{req_version}"
+              api_url = (
+                  "https://api.github.com/repos/storytold/wordcraft/releases/tags/"
+                  + urllib.parse.quote(tag_param, safe="")
+              )
+
+          tag = str(api_get(api_url).get("tag_name") or "")
+          if not TAG_RE.fullmatch(tag):
+              raise SystemExit(f"error: upstream release tag failed validation: {tag!r}")
+          target_version = tag.lstrip("v")
+
+          # 3. On scheduled checks, skip rebuilding if live site already serves this version.
+          should_build = True
+          if os.environ.get("EVENT_NAME") == "schedule" and pages_url:
+              live_info_url = f"{pages_url}/build-info.json"
+              try:
+                  req = urllib.request.Request(live_info_url, headers={"User-Agent": "wordcraft-pwa-gha"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      live = json.loads(r.read(65536).decode("utf-8"))
+                  if live.get("version") == target_version:
+                      print(f"Live site already serves WordCraft v{target_version}; skipping scheduled build.")
+                      should_build = False
+              except Exception as exc:
+                  print(f"Could not read live build-info.json ({exc}); proceeding with build.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={tag}\n")
+              out.write(f"should_deploy={'true' if should_build else 'false'}\n")
+              out.write(f"pages_enabled={'true' if pages_enabled else 'false'}\n")
+          print(f"Target version: {tag}, should_build={should_build}, pages_enabled={pages_enabled}")
+          PY
+
+      - name: Build PWA bundle from GPG-verified upstream release artifact
+        if: steps.check.outputs.should_deploy == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_VERSION: ${{ steps.check.outputs.version }}
+        run: python3 scripts/build.py --version "$TARGET_VERSION" --out dist
+
+      - name: Run static, MIME, and SRI checks
+        if: steps.check.outputs.should_deploy == 'true'
+        run: python3 scripts/smoke_test.py --dist dist --skip-browser
+
+      - name: Export build metadata
+        id: build_meta
+        if: steps.check.outputs.should_deploy == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          info = json.load(open("dist/build-info.json", encoding="utf-8"))
+          suffix = str(info.get("core_cache_suffix") or "")
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", suffix):
+              raise SystemExit(f"error: invalid core_cache_suffix in build-info.json: {suffix!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"core_cache_suffix={suffix}\n")
+          print(f"Exported core_cache_suffix={suffix}")
+          PY
+
+      - name: Upload built dist for isolated smoke test
+        if: steps.check.outputs.should_deploy == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wordcraft-dist
+          path: dist
+          retention-days: 1
+
+      - name: Upload Pages artifact
+        if: steps.check.outputs.should_deploy == 'true' && steps.check.outputs.pages_enabled == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist
+
+  smoke-test:
+    needs: build
+    if: needs.build.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout test script and lockfile
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/smoke_test.py
+            requirements-test.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wordcraft-dist
+          path: dist
+
+      - name: Install hash-pinned Playwright dependencies
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r requirements-test.txt
+
+      - name: Run headless Chromium PWA smoke test
+        timeout-minutes: 20
+        run: python3 scripts/smoke_test.py --dist dist --artifacts-dir smoke-artifacts
+
+      - name: Upload smoke test artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-artifacts
+          path: smoke-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deploy:
+    needs: [build, smoke-test]
+    if: needs.build.outputs.should_deploy == 'true' && needs.build.outputs.pages_enabled == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  verify-live:
+    needs: [build, deploy]
+    if: needs.build.outputs.should_deploy == 'true' && needs.build.outputs.pages_enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Verify live GitHub Pages deployment
+        env:
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_CACHE_SUFFIX: ${{ needs.build.outputs.core_cache_suffix }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, urllib.error, urllib.parse, urllib.request
+
+          page_url = (os.environ.get("PAGE_URL") or "").strip().rstrip("/")
+          expected_version = (os.environ.get("EXPECTED_VERSION") or "").strip().lstrip("v")
+          expected_suffix = (os.environ.get("EXPECTED_CACHE_SUFFIX") or "").strip()
+          run_id = (os.environ.get("GITHUB_RUN_ID") or "0").strip()
+          run_attempt = (os.environ.get("GITHUB_RUN_ATTEMPT") or "1").strip()
+
+          if not page_url.startswith("https://"):
+              raise SystemExit(f"error: invalid PAGE_URL: {page_url!r}")
+          if not expected_version or not expected_suffix:
+              raise SystemExit(
+                  f"error: missing expected metadata (version={expected_version!r}, suffix={expected_suffix!r})"
+              )
+
+          headers = {
+              "User-Agent": "wordcraft-pwa-gha-verify",
+              "Cache-Control": "no-cache",
+              "Pragma": "no-cache",
+          }
+
+          def fetch(url, max_bytes=2 * 1024 * 1024):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return resp.status, resp.headers.get("Content-Type", ""), resp.read(max_bytes)
+
+          # Retry for ~8 minutes (32 attempts * 15s) to absorb Pages/Fastly propagation,
+          # with a per-attempt cache-busting query string on unhashed metadata files.
+          max_attempts = 32
+          delay_s = 15
+          last_error = None
+
+          for attempt in range(1, max_attempts + 1):
+              bust = urllib.parse.quote(f"{run_id}-{run_attempt}-{attempt}", safe="")
+              try:
+                  st_info, _, info_bytes = fetch(f"{page_url}/build-info.json?v={bust}", max_bytes=65536)
+                  if st_info != 200:
+                      raise RuntimeError(f"build-info.json returned HTTP {st_info}")
+                  live_info = json.loads(info_bytes.decode("utf-8"))
+                  live_ver = str(live_info.get("version") or "")
+                  live_suffix = str(live_info.get("core_cache_suffix") or "")
+                  if live_ver != expected_version:
+                      raise RuntimeError(
+                          f"live build-info.json version={live_ver!r}, expected {expected_version!r}"
+                      )
+                  if live_suffix != expected_suffix:
+                      raise RuntimeError(
+                          f"live build-info.json core_cache_suffix={live_suffix!r}, expected {expected_suffix!r}"
+                      )
+
+                  st_sw, ct_sw, sw_bytes = fetch(f"{page_url}/sw.js?v={bust}")
+                  if st_sw != 200 or "javascript" not in ct_sw.lower():
+                      raise RuntimeError(f"sw.js HTTP {st_sw} ({ct_sw})")
+                  sw_text = sw_bytes.decode("utf-8")
+                  m_suffix = re.search(r'const CORE_CACHE_SUFFIX = "([^"]+)";', sw_text)
+                  if not m_suffix or m_suffix.group(1) != expected_suffix:
+                      raise RuntimeError(
+                          f"live sw.js CORE_CACHE_SUFFIX={m_suffix.group(1) if m_suffix else None!r}, "
+                          f"expected {expected_suffix!r}"
+                      )
+
+                  m_core = re.search(r"const CORE_ASSETS = (\[.*?\]);", sw_text, re.S)
+                  if not m_core:
+                      raise RuntimeError("CORE_ASSETS missing from live sw.js")
+                  wasm_assets = [a for a in json.loads(m_core.group(1)) if a.endswith(".wasm")]
+                  if not wasm_assets:
+                      raise RuntimeError("No .wasm asset listed in live sw.js CORE_ASSETS")
+
+                  for asset in wasm_assets:
+                      rel = asset.removeprefix("./").lstrip("/")
+                      st_w, ct_w, head_w = fetch(f"{page_url}/{rel}", max_bytes=16)
+                      if st_w != 200 or "application/wasm" not in ct_w.lower():
+                          raise RuntimeError(f"live {rel} HTTP {st_w} (Content-Type: {ct_w!r})")
+                      if head_w[:4] != b"\x00asm":
+                          raise RuntimeError(f"live {rel} missing WASM magic header (got {head_w[:4]!r})")
+
+                  print(
+                      f"[OK] Live Pages deployment verified at {page_url} "
+                      f"(v{live_ver}, {live_suffix}, {len(wasm_assets)} wasm asset(s), attempt {attempt}/{max_attempts})"
+                  )
+                  raise SystemExit(0)
+              except Exception as exc:
+                  last_error = exc
+                  print(f"[INFO] Live verification attempt {attempt}/{max_attempts} pending: {exc}")
+                  if attempt < max_attempts:
+                      time.sleep(delay_s)
+
+          raise SystemExit(f"error: live Pages verification failed after {max_attempts} attempts: {last_error}")
+          PY

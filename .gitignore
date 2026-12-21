@@ -1,0 +1,7 @@
+dist/
+.downloads/
+__pycache__/
+*.pyc
+.DS_Store
+WORKLOG.md
+smoke-artifacts/
